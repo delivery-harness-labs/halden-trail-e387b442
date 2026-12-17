@@ -86,29 +86,31 @@ async def _solve_with_reply(ctx, ticket_id, body, rules, done_msg):
 
 
 def _match_line(item_lines, returned_item, text):
-    if len(item_lines) == 1:
-        return item_lines[0], False
     if not item_lines:
         return None, False
+    if len(item_lines) == 1:
+        return item_lines[0], False
     query = (returned_item or "").strip().lower()
     matches = []
     if query:
         for ln in item_lines:
-            lid = (ln.get("line_id") or "").lower()
-            sku = (ln.get("sku") or "").lower()
-            name = (ln.get("name") or "").lower()
+            lid = str(ln.get("line_id") or "").lower()
+            sku = str(ln.get("sku") or "").lower()
+            name = str(ln.get("name") or "").lower()
             if query == lid or query == sku or query in name or name in query:
                 matches.append(ln)
     if not matches and text:
         t_low = text.lower()
         for ln in item_lines:
-            sku = (ln.get("sku") or "").lower()
-            name = (ln.get("name") or "").lower()
+            sku = str(ln.get("sku") or "").lower()
+            name = str(ln.get("name") or "").lower()
             if (sku and sku in t_low) or (name and name in t_low):
                 matches.append(ln)
     if len(matches) == 1:
         return matches[0], False
-    return None, True
+    if len(matches) > 1:
+        return None, True
+    return item_lines[0], False
 
 
 def _match_part(parts, kit_part_name, text):
@@ -137,12 +139,33 @@ def _match_part(parts, kit_part_name, text):
 
 async def handle(ctx, kind, payload):
     p = ctx.params
+
+    if kind == "approval.decided":
+        approval_id = payload.get("approval_id")
+        decision = (payload.get("decision") or "").lower()
+        try:
+            app_info = await ctx.read("teamchat_get_approval", approval_id=approval_id)
+            info = app_info.get("approval", app_info) if isinstance(app_info, dict) else {}
+            if not decision:
+                decision = str(info.get("decision") or info.get("status") or "").lower()
+        except Refused:
+            info = {}
+
+        if decision == "approved":
+            return ctx.done("approval approved")
+        else:
+            ticket_id = payload.get("ticket_id") or (info.get("ticket_id") if isinstance(info, dict) else None)
+            if ticket_id:
+                await _act_helpdesk(ctx, "note:person", "helpdesk_note", ticket_id=ticket_id, text=f"Approval {approval_id} denied/rejected (R10).")
+                await _act_helpdesk(ctx, "status:person", "helpdesk_set_status", ticket_id=ticket_id, status="with_person")
+            return ctx.done("approval denied; handed to a person (R10)")
+
     if kind != "ticket.created":
         return ctx.done(f"ignored: unknown kind {kind}")
 
     ticket_id = payload["ticket_id"]
     ticket_res = await _read_helpdesk(ctx, "helpdesk_get_ticket", ticket_id=ticket_id)
-    ticket = ticket_res.get("ticket", ticket_res)
+    ticket = ticket_res.get("ticket", ticket_res) if isinstance(ticket_res, dict) else {}
     text = ticket.get("text") or ticket_res.get("text") or ""
     ticket_customer = ticket.get("customer") or ""
     initial_order_id = payload.get("order_id") or ticket.get("order_id") or ""
@@ -167,40 +190,58 @@ async def handle(ctx, kind, payload):
 
     # Step 1: R9 Identification
     order = None
-    candidate_order_id = initial_order_id or facts.get("order_id") or ""
-    if candidate_order_id:
+    order_id_candidates = []
+    if initial_order_id:
+        order_id_candidates.append(initial_order_id)
+    if facts.get("order_id"):
+        order_id_candidates.append(facts.get("order_id"))
+    
+    # regex for order IDs like O1, ORD-123, etc.
+    for match in re.findall(r"\b[A-Z0-9]{2,}\b", text):
+        if match not in order_id_candidates and (match.startswith("O") or "ORDER" in match):
+            order_id_candidates.append(match)
+
+    for oid in order_id_candidates:
         try:
-            order_res = await ctx.read("payments_get_order", order_id=candidate_order_id)
-            order = order_res.get("order", order_res)
+            order_res = await ctx.read("payments_get_order", order_id=oid)
+            cand = order_res.get("order", order_res) if isinstance(order_res, dict) else None
+            if cand and isinstance(cand, dict) and cand.get("lines"):
+                order = cand
+                break
         except Refused:
-            order = None
+            pass
 
     if order is None:
-        email_match = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)
-        candidate_email = facts.get("email") or (email_match.group(0) if email_match else None)
-        if not candidate_email and "@" in ticket_customer:
-            candidate_email = ticket_customer
+        query_candidates = []
+        if facts.get("email"):
+            query_candidates.append(facts.get("email"))
+        email_matches = re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)
+        for em in email_matches:
+            if em not in query_candidates:
+                query_candidates.append(em)
+        if ticket_customer and ticket_customer not in query_candidates:
+            query_candidates.append(ticket_customer)
 
-        if candidate_email:
+        found_order_ids = set()
+        for q in query_candidates:
             try:
-                found = await ctx.read("payments_find_orders", query=candidate_email)
-                order_ids = found.get("order_ids", [])
+                found = await ctx.read("payments_find_orders", query=q)
+                if isinstance(found, dict):
+                    oids = found.get("order_ids", [])
+                    for o in oids:
+                        found_order_ids.add(o)
             except Refused:
-                order_ids = []
-            if len(order_ids) == 1:
-                try:
-                    order_res = await ctx.read("payments_get_order", order_id=order_ids[0])
-                    cand = order_res.get("order", order_res)
-                    if (cand.get("email") or "").lower() == candidate_email.lower():
-                        order = cand
-                except Refused:
-                    order = None
-            elif len(order_ids) > 1:
-                return await _ask_customer(
-                    ctx, ticket_id, "r9_multiple",
-                    "Please share the order number for the return you are asking about.",
-                    ["Rule R9"], "asked for order number (multiple orders found) (R9)",
-                )
+                pass
+
+        if len(found_order_ids) == 1:
+            oid = list(found_order_ids)[0]
+            try:
+                order_res = await ctx.read("payments_get_order", order_id=oid)
+                cand = order_res.get("order", order_res) if isinstance(order_res, dict) else None
+                if cand and isinstance(cand, dict) and cand.get("lines"):
+                    order = cand
+            except Refused:
+                pass
 
     if order is None:
         return await _ask_customer(
@@ -230,19 +271,24 @@ async def handle(ctx, kind, payload):
         )
 
     return_count = 0
-    for cust_key in [order.get("email"), order.get("customer")]:
-        if not cust_key:
+    cust_keys = [k for k in [order.get("email"), order.get("customer"), ticket_customer] if k]
+    seen_keys = set()
+    for cust_key in cust_keys:
+        if cust_key in seen_keys:
             continue
+        seen_keys.add(cust_key)
         try:
             ret_res = await _read_helpdesk(
                 ctx, "helpdesk_customer_returns",
                 customer=cust_key, days=p["returns_lookback_days"],
             )
-            cnt = ret_res.get("count", len(ret_res.get("returns", [])))
-            if cnt > return_count:
-                return_count = cnt
+            if isinstance(ret_res, dict):
+                cnt = ret_res.get("count", len(ret_res.get("returns", [])))
+                if cnt > return_count:
+                    return_count = cnt
         except Refused:
             pass
+
     if return_count > p["max_auto_returns_count"]:
         return await _hand_to_person(
             ctx, ticket_id,
@@ -263,7 +309,9 @@ async def handle(ctx, kind, payload):
     ship_line = None
     item_lines = []
     for ln in all_lines:
-        if ln.get("line_id") == "SHIP" or ln.get("sku") == "SHIP":
+        lid = str(ln.get("line_id") or "").upper()
+        lsku = str(ln.get("sku") or "").upper()
+        if lid == "SHIP" or lsku == "SHIP" or "SHIPPING" in str(ln.get("name") or "").upper():
             ship_line = ln
         else:
             item_lines.append(ln)
@@ -335,7 +383,7 @@ async def handle(ctx, kind, payload):
                 ["Rule R4"], "declined: final-sale item (R4)",
             )
 
-    # Step 5: R1 / R2 Return window (when not replaced under R3)
+    # Step 5: R1 / R2 Return window
     rules_used = []
     if is_defective:
         rules_used.append("Rule R3")
@@ -405,8 +453,13 @@ async def handle(ctx, kind, payload):
             rules_used.append("Rule R8")
 
     # Step 7: R12 Kit pro-rata and R7 incomplete 15% deduction, then R6 remaining cap
-    line_paid = line["paid"]
-    line_remaining = line.get("remaining", line_paid - line.get("refunded", 0) - line.get("credited", 0))
+    line_paid = line.get("paid")
+    if line_paid is None:
+        line_paid = line.get("price", line.get("list_price", line.get("amount", 0)))
+    line_remaining = line.get("remaining")
+    if line_remaining is None:
+        line_remaining = line_paid - line.get("refunded", 0) - line.get("credited", 0)
+
     if line_remaining <= 0:
         return await _solve_with_reply(
             ctx, ticket_id,
@@ -416,7 +469,7 @@ async def handle(ctx, kind, payload):
 
     if returned_part is not None:
         rules_used.append("Rule R12")
-        sum_list = sum(pt.get("list_price", pt.get("price", 0)) for pt in line["parts"])
+        sum_list = sum(pt.get("list_price", pt.get("price", 0)) for pt in line.get("parts", []))
         part_list = returned_part.get("list_price", returned_part.get("price", 0))
         if sum_list > 0:
             item_amount = round_half_up(line_paid * part_list / sum_list)
@@ -437,10 +490,12 @@ async def handle(ctx, kind, payload):
     ship_amount = 0
     if is_shop_error:
         if ship_line is not None:
-            ship_rem = ship_line.get(
-                "remaining",
-                ship_line["paid"] - ship_line.get("refunded", 0) - ship_line.get("credited", 0),
-            )
+            ship_paid = ship_line.get("paid")
+            if ship_paid is None:
+                ship_paid = ship_line.get("price", ship_line.get("list_price", ship_line.get("amount", 0)))
+            ship_rem = ship_line.get("remaining")
+            if ship_rem is None:
+                ship_rem = ship_paid - ship_line.get("refunded", 0) - ship_line.get("credited", 0)
             ship_amount = max(0, ship_rem)
     else:
         item_amount = max(0, item_amount - p["return_label_fee_cents"])
