@@ -45,13 +45,15 @@ async def _act(ctx, step, tool, **args):
 
 def _get_field(obj, key):
     if isinstance(obj, dict):
-        if obj.get(key):
+        if obj.get(key) is not None and obj.get(key) != "":
             return obj.get(key)
-        if isinstance(obj.get("ticket"), dict) and obj["ticket"].get(key):
-            return obj["ticket"].get(key)
-        if isinstance(obj.get("order"), dict) and obj["order"].get(key):
-            return obj["order"].get(key)
-    return ""
+        ticket = obj.get("ticket")
+        if isinstance(ticket, dict) and ticket.get(key) is not None and ticket.get(key) != "":
+            return ticket.get(key)
+        order = obj.get("order")
+        if isinstance(order, dict) and order.get(key) is not None and order.get(key) != "":
+            return order.get(key)
+    return None
 
 
 def _reply_text(p, body, rules):
@@ -67,7 +69,7 @@ async def _ask_customer(ctx, ticket_id, step_suffix, body, rules, done_msg):
         ticket_id=ticket_id, text=_reply_text(p, body, rules),
     )
     await _act(
-        ctx, "status:waiting", "helpdesk_set_status",
+        ctx, f"status:waiting:{step_suffix}", "helpdesk_set_status",
         ticket_id=ticket_id, status="waiting_on_customer",
     )
     return ctx.done(done_msg)
@@ -107,19 +109,21 @@ def _find_line(item_lines, returned_item, text):
     req = (returned_item or "").strip().lower()
     t_low = (text or "").lower()
 
-    # Match by line_id or SKU or exact name
     for ln in item_lines:
         lid = str(ln.get("line_id") or "").lower()
         lsku = str(ln.get("sku") or "").lower()
         lname = str(ln.get("name") or "").lower()
         if req and (req == lid or req == lsku or req == lname):
             return ln
+
+    for ln in item_lines:
+        lid = str(ln.get("line_id") or "").lower()
+        lsku = str(ln.get("sku") or "").lower()
         if lid and lid in t_low:
             return ln
         if lsku and lsku in t_low:
             return ln
 
-    # Substring name match
     matches = []
     for ln in item_lines:
         lname = str(ln.get("name") or "").lower()
@@ -129,12 +133,13 @@ def _find_line(item_lines, returned_item, text):
     if len(matches) == 1:
         return matches[0]
 
-    # Filter to remaining > 0
-    rem_lines = [ln for ln in item_lines if ln.get("remaining", ln.get("paid", 0) - ln.get("refunded", 0) - ln.get("credited", 0)) > 0]
+    rem_lines = [
+        ln for ln in item_lines
+        if (ln.get("remaining") if ln.get("remaining") is not None else (ln.get("paid", 0) - ln.get("refunded", 0) - ln.get("credited", 0))) > 0
+    ]
     if len(rem_lines) == 1:
         return rem_lines[0]
 
-    # Default to first item line
     return item_lines[0]
 
 
@@ -181,8 +186,14 @@ async def handle(ctx, kind, payload):
             return ctx.done("approval approved")
         else:
             if ticket_id:
-                await _act(ctx, "note:person", "helpdesk_note", ticket_id=ticket_id, text=f"Approval {approval_id} denied/rejected (R10).")
-                await _act(ctx, "status:person", "helpdesk_set_status", ticket_id=ticket_id, status="with_person")
+                await _act(
+                    ctx, "note:person", "helpdesk_note",
+                    ticket_id=ticket_id, text=f"Approval {approval_id} denied/rejected (R10).",
+                )
+                await _act(
+                    ctx, "status:person", "helpdesk_set_status",
+                    ticket_id=ticket_id, status="with_person",
+                )
             return ctx.done("approval denied; handed to a person (R10)")
 
     if kind != "ticket.created":
@@ -193,23 +204,23 @@ async def handle(ctx, kind, payload):
     ticket_obj = ticket_res.get("ticket", ticket_res) if isinstance(ticket_res, dict) else {}
     text = ticket_obj.get("text") or ticket_res.get("text") or ""
     ticket_customer = _get_field(ticket_res, "customer")
-    initial_order_id = payload.get("order_id") or _get_field(ticket_res, "order_id") or ""
+    initial_order_id = payload.get("order_id") or _get_field(ticket_res, "order_id")
 
     facts = await ctx.extract(text, {
         "order_id": "order number or ID mentioned in the message, or null if none",
         "email": "customer email address mentioned in the message, or null if none",
         "injury_or_safety": "true if anyone was injured or there is a safety incident, false if clearly none, null if unsure",
-        "legal_threat": "true if the customer threatens legal action, lawyer, lawsuit, or regulatory complaint, false if clearly none, null if unsure",
-        "defective": "true if the customer says the item is defective, broken in use, or failed, else false",
-        "damaged_on_arrival": "true if the item arrived damaged or broken on delivery, else false",
-        "wrong_item": "true if the customer received the wrong item, else false",
-        "used_or_damaged_by_customer": "true if the customer says they used, wore, or damaged the item (and not defective), else false",
-        "missing_parts": "true if parts, accessories, tags, or components sold with the item are missing or incomplete, else false",
-        "kit_part_returned": "name or description of the specific kit part being returned if returning only a part of a kit, else null",
-        "returned_item": "name, SKU, or description of the item being returned, or null if not specified",
+        "legal_threat": "true if customer threatens legal action, lawyer, lawsuit, or regulatory complaint, false if clearly none, null if unsure",
+        "defective": "true if customer says item is defective, broken in use, or failed, else false",
+        "damaged_on_arrival": "true if item arrived damaged or broken on delivery, else false",
+        "wrong_item": "true if customer received wrong item, else false",
+        "used_or_damaged_by_customer": "true if customer says they used, wore, or damaged the item (and not defective), else false",
+        "missing_parts": "true if parts, accessories, tags, or components sold with item are missing, else false",
+        "kit_part_returned": "name or description of specific kit part returned if returning only a part of a kit, else null",
+        "returned_item": "name, SKU, or description of item being returned, or null if not specified",
         "preference": "'refund', 'credit', 'exchange', or null if not specified",
         "exchange_sku": "SKU or item name requested for exchange, or null if none",
-        "replacement_declined": "true if customer explicitly declines/refuses a replacement for a defective item, else false",
+        "replacement_declined": "true if customer explicitly declines replacement for defective item, else false",
         "unintelligible_or_out_of_scope": "true if message is unintelligible or outside return policy scope, else false",
     })
 
@@ -217,11 +228,12 @@ async def handle(ctx, kind, payload):
     order = None
     order_id_candidates = []
     if initial_order_id:
-        order_id_candidates.append(initial_order_id)
+        order_id_candidates.append(str(initial_order_id))
     if facts.get("order_id"):
-        order_id_candidates.append(facts.get("order_id"))
+        order_id_candidates.append(str(facts.get("order_id")))
 
-    for match in re.findall(r"\b(?:O\d+|ORD-\d+|[A-Z0-9]{5,})\b", text):
+    raw_matches = re.findall(r"#?([A-Za-z0-9_-]{2,})", text)
+    for match in raw_matches:
         if match not in order_id_candidates:
             order_id_candidates.append(match)
 
@@ -245,6 +257,8 @@ async def handle(ctx, kind, payload):
                 query_candidates.append(em)
         if ticket_customer and ticket_customer not in query_candidates:
             query_candidates.append(ticket_customer)
+        if text and text not in query_candidates:
+            query_candidates.append(text)
 
         found_order_ids = []
         for q in query_candidates:
@@ -275,7 +289,7 @@ async def handle(ctx, kind, payload):
             ["Rule R9"], "asked for order number or email (R9)",
         )
 
-    # Step 2: R11 Human handoff triggers & out-of-scope check
+    # Step 2: R11 Escalation triggers & out-of-scope check
     if facts.get("injury_or_safety") is True:
         return await _hand_to_person(
             ctx, ticket_id,
@@ -328,7 +342,6 @@ async def handle(ctx, kind, payload):
             "handed to a person: out of scope",
         )
 
-    # Identify item line
     lines_dict = order.get("lines", {})
     all_lines = list(lines_dict.values()) if isinstance(lines_dict, dict) else list(lines_dict)
     ship_line = None
@@ -365,7 +378,7 @@ async def handle(ctx, kind, payload):
     is_defective = bool(facts.get("defective"))
     is_shop_error = bool(is_defective or facts.get("wrong_item") or facts.get("damaged_on_arrival"))
 
-    # Step 3 & 4: R4 final sale vs R3 defect
+    # Step 3 & 4: R4 Final sale vs R3 Defect
     if is_defective:
         if days > p["defect_warranty_days"]:
             return await _solve_with_reply(
@@ -474,7 +487,7 @@ async def handle(ctx, kind, payload):
         rules_used.append("Rule R8")
         payout_type = "credit"
 
-    # Step 7: R12 Kit pro-rata and R7 incomplete 15% deduction, then R6 remaining cap
+    # Step 7: R12 Kit pro-rata and R7 incomplete deduction, then R6 remaining cap
     line_paid = line.get("paid")
     if line_paid is None:
         line_paid = line.get("price", line.get("list_price", line.get("amount", 0)))
