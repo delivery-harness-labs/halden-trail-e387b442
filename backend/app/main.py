@@ -8,7 +8,9 @@ import os
 import pathlib
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+import hmac
+
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import db
@@ -74,3 +76,14 @@ def releases() -> list:
 def activity() -> dict:
     """The work the software has handled, newest first."""
     return _product()["activity"]
+
+
+@app.post("/api/activity")
+def report_activity(rows: list[dict], authorization: str = Header(default="")) -> dict:
+    """The harness reports each piece of work it served. Needs the token set at deployment."""
+    token = os.environ.get("ACTIVITY_TOKEN", "")
+    if not token or not hmac.compare_digest(authorization, f"Bearer {token}"):
+        raise HTTPException(401, "not allowed")
+    if not db.url():
+        raise HTTPException(503, "this console has no database")
+    return {"stored": db.add_activity(rows)}

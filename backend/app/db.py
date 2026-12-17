@@ -18,8 +18,32 @@ def url() -> str:
     return os.environ.get("DATABASE_URL", "")
 
 
+def schema() -> str:
+    """This product's own schema. One Postgres instance can hold several products, each in its schema."""
+    name = os.environ.get("DB_SCHEMA", "public")
+    if not name.replace("_", "").isalnum():
+        raise ValueError("DB_SCHEMA may hold letters, digits and underscores only")
+    return name
+
+
 def connect():
-    return psycopg.connect(url(), row_factory=dict_row, connect_timeout=10)
+    db = psycopg.connect(url(), row_factory=dict_row, connect_timeout=10)
+    db.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema()}"')
+    db.execute(f'SET search_path TO "{schema()}"')
+    return db
+
+
+def add_activity(rows: list) -> int:
+    """Rows reported by the harness. A request id already stored is skipped, so a report can be sent again."""
+    n = 0
+    with connect() as db:
+        for r in rows[:500]:
+            n += db.execute(
+                "INSERT INTO activity (request_id, kind, subject, status, summary, version, virtual_now, seconds) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (request_id) DO NOTHING",
+                (r.get("request_id"), r.get("kind"), r.get("subject"), r.get("status"), str(r.get("summary") or "")[:500],
+                 r.get("version"), r.get("virtual_now"), r.get("seconds"))).rowcount
+    return n
 
 
 def load_release(doc: dict) -> None:
