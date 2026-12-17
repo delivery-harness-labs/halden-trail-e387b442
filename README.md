@@ -54,6 +54,11 @@ RELEASES.md        every released version, its mold, gate result and commit
 mold/mold.json     what discovery learned: rules, numbers, decisions taken where nobody answered
 app/handler.py     the product: handle(ctx, kind, payload) decides and acts on each piece of work
 issues/            one file per issue; every commit names its issue and the run that made it
+product.json       what the console shows: rules, numbers, releases, known gaps
+backend/           the console's API (FastAPI, Docker)
+frontend/          the console's pages (React, Tailwind, Vite, Docker)
+docker-compose.yml both on your machine: docker compose up --build, then http://localhost:8080
+render.yaml        the backend on Render          netlify.toml   the frontend on Netlify
 ```
 
 The harness deploys a released version itself: it loads `app/handler.py` at the tagged commit, runs it beside the

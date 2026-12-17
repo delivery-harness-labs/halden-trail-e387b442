@@ -1,0 +1,10 @@
+# Render blueprint: the backend as a free web service, built from backend/Dockerfile.
+services:
+  - type: web
+    name: halden-trail-e387b442-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeploy: true
