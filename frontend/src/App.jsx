@@ -155,7 +155,7 @@ export default function App() {
               const s = sourceOf(r.source);
               return (
                 <li key={r.id} className="flex flex-col gap-2 py-4 sm:flex-row sm:gap-5">
-                  <span className="h-fit w-fit shrink-0 rounded-lg bg-indigo-600 px-2.5 py-1 font-mono text-xs font-semibold text-white">{r.id}</span>
+                  <span className="h-fit w-12 shrink-0 rounded-lg bg-indigo-600 py-1 text-center font-mono text-xs font-semibold text-white">{r.id}</span>
                   <div className="min-w-0 flex-1">
                     <p className="text-sm leading-relaxed text-slate-800">{r.text}</p>
                     <div className="mt-2"><Pill tone={s.tone}>{s.label}</Pill></div>
