@@ -100,7 +100,8 @@ export default function App() {
   const live = releases[releases.length - 1];
   const allPassed = live && live.checks_passed === live.checks_total;
   const confirmed = p.rules.filter((r) => (r.source || "").startsWith("confirmed")).length;
-  const nav = [["rules", "Rules"], ["work", "Work"], ["numbers", "Numbers"], ["decisions", "Decisions"], ["releases", "Releases"]];
+  const act = p.activity || { total: 0, by_status: {}, recent: [] };
+  const nav = [["activity", "Work handled"], ["rules", "Rules"], ["work", "Work"], ["numbers", "Numbers"], ["decisions", "Decisions"], ["releases", "Releases"]];
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800">
@@ -132,7 +133,7 @@ export default function App() {
                 sub="written by an examiner the builder never sees" tone={allPassed ? "text-emerald-600" : "text-amber-600"} />
           <Stat label="Planted bugs caught" value={live?.bugs_planted ? `${live.bugs_caught}/${live.bugs_planted}` : "–"}
                 sub="bugs put in on purpose to test the checks" />
-          <Stat label="Releases" value={releases.length} sub={live ? `latest from run ${live.run_id}` : "none yet"} />
+          <Stat label="Work handled" value={act.total} sub={p.storage === "database" ? "recorded in the product's database" : "no database connected"} />
         </div>
 
         {live?.known_gaps?.length > 0 && (
@@ -146,6 +147,39 @@ export default function App() {
             </ul>
           </div>
         )}
+
+        <Card id="activity" title="Work handled" hint={p.storage === "database" ? "from the product's own database" : "no database connected"}>
+          {act.total === 0 ? (
+            <p className="text-sm text-slate-500">No work recorded yet. Each ticket or event the software handles appears here.</p>
+          ) : (
+            <>
+              <div className="mb-4 flex flex-wrap gap-2">
+                <Pill tone="indigo">{act.total} in total</Pill>
+                {Object.entries(act.by_status).map(([k, n]) => (
+                  <Pill key={k} tone={k === "handled" ? "green" : k === "deferred" ? "amber" : "slate"}>{n} {k}</Pill>
+                ))}
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[40rem] text-left text-sm">
+                  <thead className="text-xs uppercase tracking-wide text-slate-500">
+                    <tr><th className="pb-3">When</th><th className="pb-3">Work</th><th className="pb-3">Outcome</th><th className="pb-3">What was done</th><th className="pb-3">Version</th></tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {act.recent.map((a, i) => (
+                      <tr key={i} className="align-top">
+                        <td className="whitespace-nowrap py-2.5 text-xs text-slate-500">{(a.at || "").replace("T", " ").slice(0, 19)}</td>
+                        <td className="py-2.5"><span className="font-mono text-xs text-indigo-700">{a.kind}</span><br /><span className="text-xs text-slate-500">{a.subject}</span></td>
+                        <td className="py-2.5"><Pill tone={a.status === "handled" ? "green" : a.status === "deferred" ? "amber" : "slate"}>{a.status}</Pill></td>
+                        <td className="py-2.5 text-slate-700">{a.summary}</td>
+                        <td className="py-2.5 text-xs text-slate-500">v{a.version}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </Card>
 
         <Card id="rules" title="Rules the software follows" hint={`${rules.length} of ${p.rules.length} shown`}>
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search the rules…"
