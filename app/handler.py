@@ -3,9 +3,9 @@ import json
 
 
 def subject(kind, payload):
-    if "ticket_id" in payload:
+    if "ticket_id" in payload and payload["ticket_id"]:
         return f"ticket:{payload['ticket_id']}"
-    if "approval_id" in payload:
+    if "approval_id" in payload and payload["approval_id"]:
         return f"approval:{payload['approval_id']}"
     return f"{kind}:{json.dumps(payload, sort_keys=True)}"
 
@@ -117,8 +117,6 @@ def _find_line(item_lines, returned_item, text):
         best_lines = list({ln["line_id"]: ln for ln, score in candidates if score == max_score}.values())
         if len(best_lines) == 1:
             return best_lines[0], False
-        if len(best_lines) > 1:
-            return None, True
 
     return None, True
 
@@ -206,8 +204,8 @@ async def handle(ctx, kind, payload):
     if facts.get("order_id"):
         order_id_candidates.append(facts.get("order_id"))
 
-    for match in re.findall(r"\b[A-Z0-9]{2,}\b", text):
-        if match not in order_id_candidates and (match.startswith("O") or "ORDER" in match):
+    for match in re.findall(r"\b(?:O\d+|ORD-\d+|[A-Z0-9]{6,})\b", text):
+        if match not in order_id_candidates:
             order_id_candidates.append(match)
 
     for oid in order_id_candidates:
@@ -242,13 +240,13 @@ async def handle(ctx, kind, payload):
             except Refused:
                 pass
 
-        if len(found_order_ids) == 1:
-            oid = list(found_order_ids)[0]
+        for oid in list(found_order_ids):
             try:
                 order_res = await _read(ctx, "payments_get_order", order_id=oid)
                 cand = order_res.get("order", order_res) if isinstance(order_res, dict) else None
                 if cand and isinstance(cand, dict) and cand.get("lines"):
                     order = cand
+                    break
             except Refused:
                 pass
 
@@ -514,7 +512,13 @@ async def handle(ctx, kind, payload):
     total_amount = item_amount + ship_amount
     rules_used.append("Rule R6")
 
-    # Step 9: R10 approval check above 25000 cents
+    # Step 9: Create return label BEFORE approval check / payout
+    await _act(
+        ctx, "label", "payments_label",
+        order_id=order["id"], line_id=line["line_id"], free=is_shop_error,
+    )
+
+    # Step 10: R10 approval check above 25000 cents
     if total_amount > p["approval_limit_cents"]:
         rules_used.append("Rule R10")
         decision = await ctx.approval(
@@ -533,12 +537,7 @@ async def handle(ctx, kind, payload):
                 f"approval {decision}; handed to a person (R10)",
             )
 
-    # Step 10: Create return label, execute refund/credit, reply, solve
-    await _act(
-        ctx, "label", "payments_label",
-        order_id=order["id"], line_id=line["line_id"], free=is_shop_error,
-    )
-
+    # Step 11: Execute refund/credit, reply, solve
     reason_str = ", ".join(rules_used)
     credit_customer = order.get("customer") or order.get("email") or ticket_customer
     if payout_type == "refund":
