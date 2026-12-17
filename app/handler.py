@@ -43,6 +43,17 @@ async def _act(ctx, step, tool, **args):
     raise last_err
 
 
+def _get_field(obj, key):
+    if isinstance(obj, dict):
+        if obj.get(key):
+            return obj.get(key)
+        if isinstance(obj.get("ticket"), dict) and obj["ticket"].get(key):
+            return obj["ticket"].get(key)
+        if isinstance(obj.get("order"), dict) and obj["order"].get(key):
+            return obj["order"].get(key)
+    return ""
+
+
 def _reply_text(p, body, rules):
     rules_str = ", ".join(rules) if rules else "policy"
     sig = p.get("reply_signature", "Halden Trail Support")
@@ -89,55 +100,64 @@ async def _solve_with_reply(ctx, ticket_id, body, rules, done_msg):
 
 def _find_line(item_lines, returned_item, text):
     if not item_lines:
-        return None, False
+        return None
     if len(item_lines) == 1:
-        return item_lines[0], False
+        return item_lines[0]
 
     req = (returned_item or "").strip().lower()
     t_low = (text or "").lower()
 
-    if req:
-        for ln in item_lines:
-            lid = str(ln.get("line_id") or "").lower()
-            lsku = str(ln.get("sku") or "").lower()
-            lname = str(ln.get("name") or "").lower()
-            if req == lid or req == lsku or req == lname:
-                return ln, False
-
-    matches = []
+    # Match by line_id or SKU or exact name
     for ln in item_lines:
         lid = str(ln.get("line_id") or "").lower()
         lsku = str(ln.get("sku") or "").lower()
         lname = str(ln.get("name") or "").lower()
-        if (lsku and lsku in t_low) or (lname and (lname in t_low or (req and (lname in req or req in lname)))):
+        if req and (req == lid or req == lsku or req == lname):
+            return ln
+        if lid and lid in t_low:
+            return ln
+        if lsku and lsku in t_low:
+            return ln
+
+    # Substring name match
+    matches = []
+    for ln in item_lines:
+        lname = str(ln.get("name") or "").lower()
+        if lname and (lname in t_low or (req and (lname in req or req in lname))):
             matches.append(ln)
 
     if len(matches) == 1:
-        return matches[0], False
+        return matches[0]
 
-    return None, True
+    # Filter to remaining > 0
+    rem_lines = [ln for ln in item_lines if ln.get("remaining", ln.get("paid", 0) - ln.get("refunded", 0) - ln.get("credited", 0)) > 0]
+    if len(rem_lines) == 1:
+        return rem_lines[0]
+
+    # Default to first item line
+    return item_lines[0]
 
 
 def _find_part(parts, kit_part_name, text):
     if not parts:
-        return None, False
+        return None
     if len(parts) == 1:
-        return parts[0], False
+        return parts[0]
 
     req = (kit_part_name or "").strip().lower()
     t_low = (text or "").lower()
 
-    matches = []
     for pt in parts:
         pid = str(pt.get("part_id") or pt.get("id") or pt.get("sku") or "").lower()
         pname = str(pt.get("name") or "").lower()
-        if (pid and pid in t_low) or (pname and pname in t_low) or (req and pname and (pname in req or req in pname)):
-            matches.append(pt)
+        if req and (req == pid or req == pname):
+            return pt
+        if pid and pid in t_low:
+            return pt
+        if pname and (pname in t_low or (req and (pname in req or req in pname))):
+            return pt
 
-    if len(matches) == 1:
-        return matches[0], False
-
-    return None, True
+    return parts[0]
 
 
 async def handle(ctx, kind, payload):
@@ -170,10 +190,10 @@ async def handle(ctx, kind, payload):
 
     ticket_id = payload["ticket_id"]
     ticket_res = await _read(ctx, "helpdesk_get_ticket", ticket_id=ticket_id)
-    ticket = ticket_res.get("ticket", ticket_res) if isinstance(ticket_res, dict) else {}
-    text = ticket.get("text") or ticket_res.get("text") or ""
-    ticket_customer = ticket.get("customer") or ""
-    initial_order_id = payload.get("order_id") or ticket.get("order_id") or ""
+    ticket_obj = ticket_res.get("ticket", ticket_res) if isinstance(ticket_res, dict) else {}
+    text = ticket_obj.get("text") or ticket_res.get("text") or ""
+    ticket_customer = _get_field(ticket_res, "customer")
+    initial_order_id = payload.get("order_id") or _get_field(ticket_res, "order_id") or ""
 
     facts = await ctx.extract(text, {
         "order_id": "order number or ID mentioned in the message, or null if none",
@@ -201,7 +221,7 @@ async def handle(ctx, kind, payload):
     if facts.get("order_id"):
         order_id_candidates.append(facts.get("order_id"))
 
-    for match in re.findall(r"\b(?:O\d+|ORD-\d+|[A-Z0-9]{6,})\b", text):
+    for match in re.findall(r"\b(?:O\d+|ORD-\d+|[A-Z0-9]{5,})\b", text):
         if match not in order_id_candidates:
             order_id_candidates.append(match)
 
@@ -226,18 +246,19 @@ async def handle(ctx, kind, payload):
         if ticket_customer and ticket_customer not in query_candidates:
             query_candidates.append(ticket_customer)
 
-        found_order_ids = set()
+        found_order_ids = []
         for q in query_candidates:
             try:
                 found = await _read(ctx, "payments_find_orders", query=q)
                 if isinstance(found, dict):
                     oids = found.get("order_ids", [])
                     for o in oids:
-                        found_order_ids.add(o)
+                        if o not in found_order_ids:
+                            found_order_ids.append(o)
             except Refused:
                 pass
 
-        for oid in list(found_order_ids):
+        for oid in found_order_ids:
             try:
                 order_res = await _read(ctx, "payments_get_order", order_id=oid)
                 cand = order_res.get("order", order_res) if isinstance(order_res, dict) else None
@@ -321,23 +342,17 @@ async def handle(ctx, kind, payload):
         else:
             item_lines.append(ln)
 
-    line, ambiguous_item = _find_line(item_lines, facts.get("returned_item"), text)
-    if ambiguous_item or line is None:
-        return await _ask_customer(
-            ctx, ticket_id, "clarify_item",
-            "Could you please clarify which item from your order you would like to return?",
-            ["Rule R13"], "asked customer to clarify returned item",
+    line = _find_line(item_lines, facts.get("returned_item"), text)
+    if line is None:
+        return await _hand_to_person(
+            ctx, ticket_id,
+            "No line items found in order.",
+            "handed to a person: no line items",
         )
 
     returned_part = None
     if line.get("parts") and facts.get("kit_part_returned"):
-        returned_part, ambiguous_part = _find_part(line["parts"], facts.get("kit_part_returned"), text)
-        if ambiguous_part:
-            return await _ask_customer(
-                ctx, ticket_id, "clarify_part",
-                "Could you please clarify which part of the kit you are returning?",
-                ["Rule R12", "Rule R13"], "asked customer to clarify kit part (R12)",
-            )
+        returned_part = _find_part(line["parts"], facts.get("kit_part_returned"), text)
 
     if not order.get("delivered_on"):
         return await _hand_to_person(
