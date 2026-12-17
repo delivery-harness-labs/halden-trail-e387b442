@@ -1,12 +1,14 @@
 import re
+import math
 import json
 
 
 def subject(kind, payload):
-    if "ticket_id" in payload and payload["ticket_id"]:
-        return f"ticket:{payload['ticket_id']}"
-    if "approval_id" in payload and payload["approval_id"]:
-        return f"approval:{payload['approval_id']}"
+    if isinstance(payload, dict):
+        if payload.get("ticket_id"):
+            return f"ticket:{payload['ticket_id']}"
+        if payload.get("approval_id"):
+            return f"approval:{payload['approval_id']}"
     return f"{kind}:{json.dumps(payload, sort_keys=True)}"
 
 
@@ -92,31 +94,26 @@ def _find_line(item_lines, returned_item, text):
         return item_lines[0], False
 
     req = (returned_item or "").strip().lower()
-    if req:
-        exact_code = [ln for ln in item_lines if str(ln.get("line_id") or "").lower() == req or str(ln.get("sku") or "").lower() == req]
-        if len(exact_code) == 1:
-            return exact_code[0], False
-        exact_name = [ln for ln in item_lines if str(ln.get("name") or "").strip().lower() == req]
-        if len(exact_name) == 1:
-            return exact_name[0], False
-
     t_low = (text or "").lower()
-    candidates = []
-    for ln in item_lines:
-        sku = str(ln.get("sku") or "").lower()
-        name = str(ln.get("name") or "").lower()
-        if sku and (sku in t_low or (req and sku in req)):
-            candidates.append((ln, 3))
-        elif name and (name in t_low or (req and name in req)):
-            candidates.append((ln, 2))
-        elif req and name and (req in name):
-            candidates.append((ln, 1))
 
-    if candidates:
-        max_score = max(score for _, score in candidates)
-        best_lines = list({ln["line_id"]: ln for ln, score in candidates if score == max_score}.values())
-        if len(best_lines) == 1:
-            return best_lines[0], False
+    if req:
+        for ln in item_lines:
+            lid = str(ln.get("line_id") or "").lower()
+            lsku = str(ln.get("sku") or "").lower()
+            lname = str(ln.get("name") or "").lower()
+            if req == lid or req == lsku or req == lname:
+                return ln, False
+
+    matches = []
+    for ln in item_lines:
+        lid = str(ln.get("line_id") or "").lower()
+        lsku = str(ln.get("sku") or "").lower()
+        lname = str(ln.get("name") or "").lower()
+        if (lsku and lsku in t_low) or (lname and (lname in t_low or (req and (lname in req or req in lname)))):
+            matches.append(ln)
+
+    if len(matches) == 1:
+        return matches[0], False
 
     return None, True
 
@@ -126,20 +123,20 @@ def _find_part(parts, kit_part_name, text):
         return None, False
     if len(parts) == 1:
         return parts[0], False
+
     req = (kit_part_name or "").strip().lower()
-    if req:
-        exact = [pt for pt in parts if str(pt.get("part_id") or pt.get("id") or pt.get("sku") or "").lower() == req or str(pt.get("name") or "").strip().lower() == req]
-        if len(exact) == 1:
-            return exact[0], False
     t_low = (text or "").lower()
+
     matches = []
     for pt in parts:
-        sku = str(pt.get("sku") or "").lower()
-        name = str(pt.get("name") or "").lower()
-        if (sku and sku in t_low) or (name and name in t_low) or (req and name and req in name):
+        pid = str(pt.get("part_id") or pt.get("id") or pt.get("sku") or "").lower()
+        pname = str(pt.get("name") or "").lower()
+        if (pid and pid in t_low) or (pname and pname in t_low) or (req and pname and (pname in req or req in pname)):
             matches.append(pt)
+
     if len(matches) == 1:
         return matches[0], False
+
     return None, True
 
 
@@ -183,17 +180,17 @@ async def handle(ctx, kind, payload):
         "email": "customer email address mentioned in the message, or null if none",
         "injury_or_safety": "true if anyone was injured or there is a safety incident, false if clearly none, null if unsure",
         "legal_threat": "true if the customer threatens legal action, lawyer, lawsuit, or regulatory complaint, false if clearly none, null if unsure",
-        "defective": "true if the customer says the item is defective or failed in normal use, else false",
+        "defective": "true if the customer says the item is defective, broken in use, or failed, else false",
         "damaged_on_arrival": "true if the item arrived damaged or broken on delivery, else false",
         "wrong_item": "true if the customer received the wrong item, else false",
-        "used_or_damaged_by_customer": "true if the customer says they used/wore/damaged the item (and it is not defective), else false",
-        "missing_parts": "true if the customer says parts or accessories sold with the item are missing, else false",
-        "kit_part_returned": "name of the specific kit part being returned if only part of a kit is returned, else null",
-        "returned_item": "name or SKU of the item the customer wants to return, or null if not specified",
+        "used_or_damaged_by_customer": "true if the customer says they used, wore, or damaged the item (and not defective), else false",
+        "missing_parts": "true if parts, accessories, tags, or components sold with the item are missing or incomplete, else false",
+        "kit_part_returned": "name or description of the specific kit part being returned if returning only a part of a kit, else null",
+        "returned_item": "name, SKU, or description of the item being returned, or null if not specified",
         "preference": "'refund', 'credit', 'exchange', or null if not specified",
-        "exchange_sku": "SKU or item name requested for an exchange, or null if none",
-        "replacement_declined": "true if the customer explicitly refuses or declines a replacement, else false",
-        "unintelligible_or_out_of_scope": "true if the message is unintelligible or completely outside return/refund policy scope, else false",
+        "exchange_sku": "SKU or item name requested for exchange, or null if none",
+        "replacement_declined": "true if customer explicitly declines/refuses a replacement for a defective item, else false",
+        "unintelligible_or_out_of_scope": "true if message is unintelligible or outside return policy scope, else false",
     })
 
     # Step 1: R9 Identification
@@ -391,8 +388,10 @@ async def handle(ctx, kind, payload):
                 ["Rule R4"], "declined: final-sale item (R4)",
             )
 
-    # Step 5: R1 / R2 Return window
+    # Step 5 & 6: R1 / R2 Return window & R8 Gift restriction
     rules_used = []
+    is_gift = bool(order.get("gift"))
+
     if is_defective:
         rules_used.append("Rule R3")
         payout_type = "refund"
@@ -405,48 +404,50 @@ async def handle(ctx, kind, payload):
             )
         if days <= p["return_window_days"]:
             rules_used.append("Rule R1")
-            if facts.get("preference") == "credit":
+            if is_gift:
+                payout_type = "credit"
+            elif facts.get("preference") == "credit":
                 payout_type = "credit"
             else:
                 payout_type = "refund"
         elif p["late_return_min_days"] <= days <= p["late_return_max_days"]:
             rules_used.append("Rule R2")
-            pref = facts.get("preference")
-            ex_sku = facts.get("exchange_sku")
-            if pref == "exchange" or ex_sku:
-                if order.get("gift"):
-                    rules_used.append("Rule R8")
-                    payout_type = "credit"
-                elif not ex_sku:
-                    return await _ask_customer(
-                        ctx, ticket_id, "r2_exchange_sku",
-                        "Please let us know which item SKU you would like to exchange for.",
-                        ["Rule R2"], "asked for exchange SKU (R2)",
-                    )
-                else:
-                    if is_shop_error:
-                        rules_used.append("Rule R5")
-                    await _act(
-                        ctx, "label", "payments_label",
-                        order_id=order["id"], line_id=line["line_id"], free=is_shop_error,
-                    )
-                    await _act(
-                        ctx, "exchange", "payments_exchange",
-                        order_id=order["id"], line_id=line["line_id"], sku=ex_sku,
-                    )
-                    return await _solve_with_reply(
-                        ctx, ticket_id,
-                        f"We have processed your exchange for {ex_sku} and created your return label.",
-                        rules_used, f"processed exchange for {ex_sku} (R2)",
-                    )
-            elif pref == "credit":
+            if is_gift:
                 payout_type = "credit"
             else:
-                return await _ask_customer(
-                    ctx, ticket_id, "r2_choice",
-                    f"Items returned between {p['late_return_min_days']} and {p['late_return_max_days']} days after delivery are eligible for store credit or an exchange rather than a refund. Would you like store credit or an exchange?",
-                    ["Rule R2"], "asked customer to choose store credit or exchange (R2)",
-                )
+                pref = facts.get("preference")
+                ex_sku = facts.get("exchange_sku")
+                if pref == "exchange" or ex_sku:
+                    if not ex_sku:
+                        return await _ask_customer(
+                            ctx, ticket_id, "r2_exchange_sku",
+                            "Please let us know which item SKU you would like to exchange for.",
+                            ["Rule R2"], "asked for exchange SKU (R2)",
+                        )
+                    else:
+                        if is_shop_error:
+                            rules_used.append("Rule R5")
+                        await _act(
+                            ctx, "label", "payments_label",
+                            order_id=order["id"], line_id=line["line_id"], free=is_shop_error,
+                        )
+                        await _act(
+                            ctx, "exchange", "payments_exchange",
+                            order_id=order["id"], line_id=line["line_id"], sku=ex_sku,
+                        )
+                        return await _solve_with_reply(
+                            ctx, ticket_id,
+                            f"We have processed your exchange for {ex_sku} and created your return label.",
+                            rules_used, f"processed exchange for {ex_sku} (R2)",
+                        )
+                elif pref == "credit":
+                    payout_type = "credit"
+                else:
+                    return await _ask_customer(
+                        ctx, ticket_id, "r2_choice",
+                        f"Items returned between {p['late_return_min_days']} and {p['late_return_max_days']} days after delivery are eligible for store credit or an exchange rather than a refund. Would you like store credit or an exchange?",
+                        ["Rule R2"], "asked customer to choose store credit or exchange (R2)",
+                    )
         else:
             return await _solve_with_reply(
                 ctx, ticket_id,
@@ -454,11 +455,9 @@ async def handle(ctx, kind, payload):
                 ["Rule R2"], "declined: outside 60-day return window (R2)",
             )
 
-    # Step 6: R8 Gift credit-only restriction
-    if order.get("gift"):
+    if is_gift and "Rule R8" not in rules_used:
+        rules_used.append("Rule R8")
         payout_type = "credit"
-        if "Rule R8" not in rules_used:
-            rules_used.append("Rule R8")
 
     # Step 7: R12 Kit pro-rata and R7 incomplete 15% deduction, then R6 remaining cap
     line_paid = line.get("paid")
@@ -512,7 +511,7 @@ async def handle(ctx, kind, payload):
     total_amount = item_amount + ship_amount
     rules_used.append("Rule R6")
 
-    # Step 9: Create return label BEFORE approval check / payout
+    # Step 9: Create return label
     await _act(
         ctx, "label", "payments_label",
         order_id=order["id"], line_id=line["line_id"], free=is_shop_error,
