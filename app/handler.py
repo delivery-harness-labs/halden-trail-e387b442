@@ -1,0 +1,513 @@
+import re
+import json
+
+
+def subject(kind, payload):
+    if "ticket_id" in payload:
+        return f"ticket:{payload['ticket_id']}"
+    if "approval_id" in payload:
+        return f"approval:{payload['approval_id']}"
+    return f"{kind}:{json.dumps(payload, sort_keys=True)}"
+
+
+def _is_503(err):
+    msg = str(err).lower()
+    return "503" in msg or "unavailable" in msg
+
+
+async def _read_helpdesk(ctx, tool, **args):
+    last_err = None
+    for _ in range(4):
+        try:
+            return await ctx.read(tool, **args)
+        except Refused as e:
+            if _is_503(e):
+                last_err = e
+                continue
+            raise
+    raise last_err
+
+
+async def _act_helpdesk(ctx, step, tool, **args):
+    last_err = None
+    for _ in range(4):
+        try:
+            return await ctx.act(step, tool, **args)
+        except Refused as e:
+            if _is_503(e):
+                last_err = e
+                continue
+            raise
+    raise last_err
+
+
+def _reply_text(p, body, rules):
+    rules_str = ", ".join(rules) if rules else "policy"
+    sig = p["reply_signature"]
+    return f"{body} ({rules_str}.)\n\n{sig}"
+
+
+async def _ask_customer(ctx, ticket_id, step_suffix, body, rules, done_msg):
+    p = ctx.params
+    await _act_helpdesk(
+        ctx, f"reply:{step_suffix}", "helpdesk_reply",
+        ticket_id=ticket_id, text=_reply_text(p, body, rules),
+    )
+    await _act_helpdesk(
+        ctx, "status:waiting", "helpdesk_set_status",
+        ticket_id=ticket_id, status="waiting_on_customer",
+    )
+    return ctx.done(done_msg)
+
+
+async def _hand_to_person(ctx, ticket_id, note_text, done_msg):
+    await _act_helpdesk(
+        ctx, "note:person", "helpdesk_note",
+        ticket_id=ticket_id, text=note_text,
+    )
+    await _act_helpdesk(
+        ctx, "status:person", "helpdesk_set_status",
+        ticket_id=ticket_id, status="with_person",
+    )
+    return ctx.done(done_msg)
+
+
+async def _solve_with_reply(ctx, ticket_id, body, rules, done_msg):
+    p = ctx.params
+    await _act_helpdesk(
+        ctx, "reply", "helpdesk_reply",
+        ticket_id=ticket_id, text=_reply_text(p, body, rules),
+    )
+    await _act_helpdesk(
+        ctx, "status:solved", "helpdesk_set_status",
+        ticket_id=ticket_id, status="solved",
+    )
+    return ctx.done(done_msg)
+
+
+def _match_line(item_lines, returned_item, text):
+    if len(item_lines) == 1:
+        return item_lines[0], False
+    if not item_lines:
+        return None, False
+    query = (returned_item or "").strip().lower()
+    matches = []
+    if query:
+        for ln in item_lines:
+            lid = (ln.get("line_id") or "").lower()
+            sku = (ln.get("sku") or "").lower()
+            name = (ln.get("name") or "").lower()
+            if query == lid or query == sku or query in name or name in query:
+                matches.append(ln)
+    if not matches and text:
+        t_low = text.lower()
+        for ln in item_lines:
+            sku = (ln.get("sku") or "").lower()
+            name = (ln.get("name") or "").lower()
+            if (sku and sku in t_low) or (name and name in t_low):
+                matches.append(ln)
+    if len(matches) == 1:
+        return matches[0], False
+    return None, True
+
+
+def _match_part(parts, kit_part_name, text):
+    if not parts:
+        return None, False
+    query = (kit_part_name or "").strip().lower()
+    matches = []
+    if query:
+        for pt in parts:
+            pid = str(pt.get("part_id") or pt.get("id") or "").lower()
+            sku = str(pt.get("sku") or "").lower()
+            name = str(pt.get("name") or "").lower()
+            if query == pid or query == sku or (name and (query in name or name in query)):
+                matches.append(pt)
+    if not matches and text:
+        t_low = text.lower()
+        for pt in parts:
+            sku = str(pt.get("sku") or "").lower()
+            name = str(pt.get("name") or "").lower()
+            if (sku and sku in t_low) or (name and name in t_low):
+                matches.append(pt)
+    if len(matches) == 1:
+        return matches[0], False
+    return None, True
+
+
+async def handle(ctx, kind, payload):
+    p = ctx.params
+    if kind != "ticket.created":
+        return ctx.done(f"ignored: unknown kind {kind}")
+
+    ticket_id = payload["ticket_id"]
+    ticket_res = await _read_helpdesk(ctx, "helpdesk_get_ticket", ticket_id=ticket_id)
+    ticket = ticket_res.get("ticket", ticket_res)
+    text = ticket.get("text") or ticket_res.get("text") or ""
+    ticket_customer = ticket.get("customer") or ""
+    initial_order_id = payload.get("order_id") or ticket.get("order_id") or ""
+
+    facts = await ctx.extract(text, {
+        "order_id": "order number or ID mentioned in the message, or null if none",
+        "email": "customer email address mentioned in the message, or null if none",
+        "injury_or_safety": "true if anyone was injured or there is a safety incident, false if clearly none, null if unsure",
+        "legal_threat": "true if the customer threatens legal action, lawyer, lawsuit, or regulatory complaint, false if clearly none, null if unsure",
+        "defective": "true if the customer says the item is defective or failed in normal use, else false",
+        "damaged_on_arrival": "true if the item arrived damaged or broken on delivery, else false",
+        "wrong_item": "true if the customer received the wrong item, else false",
+        "used_or_damaged_by_customer": "true if the customer says they used/wore/damaged the item (and it is not defective), else false",
+        "missing_parts": "true if the customer says parts or accessories sold with the item are missing, else false",
+        "kit_part_returned": "name of the specific kit part being returned if only part of a kit is returned, else null",
+        "returned_item": "name or SKU of the item the customer wants to return, or null if not specified",
+        "preference": "'refund', 'credit', 'exchange', or null if not specified",
+        "exchange_sku": "SKU or item name requested for an exchange, or null if none",
+        "replacement_declined": "true if the customer explicitly refuses or declines a replacement, else false",
+        "unintelligible_or_out_of_scope": "true if the message is unintelligible or completely outside return/refund policy scope, else false",
+    })
+
+    # Step 1: R9 Identification
+    order = None
+    candidate_order_id = initial_order_id or facts.get("order_id") or ""
+    if candidate_order_id:
+        try:
+            order_res = await ctx.read("payments_get_order", order_id=candidate_order_id)
+            order = order_res.get("order", order_res)
+        except Refused:
+            order = None
+
+    if order is None:
+        email_match = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)
+        candidate_email = facts.get("email") or (email_match.group(0) if email_match else None)
+        if not candidate_email and "@" in ticket_customer:
+            candidate_email = ticket_customer
+
+        if candidate_email:
+            try:
+                found = await ctx.read("payments_find_orders", query=candidate_email)
+                order_ids = found.get("order_ids", [])
+            except Refused:
+                order_ids = []
+            if len(order_ids) == 1:
+                try:
+                    order_res = await ctx.read("payments_get_order", order_id=order_ids[0])
+                    cand = order_res.get("order", order_res)
+                    if (cand.get("email") or "").lower() == candidate_email.lower():
+                        order = cand
+                except Refused:
+                    order = None
+            elif len(order_ids) > 1:
+                return await _ask_customer(
+                    ctx, ticket_id, "r9_multiple",
+                    "Please share the order number for the return you are asking about.",
+                    ["Rule R9"], "asked for order number (multiple orders found) (R9)",
+                )
+
+    if order is None:
+        return await _ask_customer(
+            ctx, ticket_id, "r9",
+            "Please provide your order number or the email address used on your order so we can look up your return.",
+            ["Rule R9"], "asked for order number or email (R9)",
+        )
+
+    # Step 2: R11 Human handoff triggers & out-of-scope check
+    if facts.get("injury_or_safety") is True or facts.get("injury_or_safety") is None:
+        return await _hand_to_person(
+            ctx, ticket_id,
+            "Handing to a person per R11: possible injury or safety incident.",
+            "handed to a person: injury/safety (R11)",
+        )
+    if facts.get("legal_threat") is True or facts.get("legal_threat") is None:
+        return await _hand_to_person(
+            ctx, ticket_id,
+            "Handing to a person per R11: possible legal threat.",
+            "handed to a person: legal threat (R11)",
+        )
+    if order.get("dispute_open"):
+        return await _hand_to_person(
+            ctx, ticket_id,
+            "Handing to a person per R11: open payment dispute on order.",
+            "handed to a person: open payment dispute (R11)",
+        )
+
+    return_count = 0
+    for cust_key in [order.get("email"), order.get("customer")]:
+        if not cust_key:
+            continue
+        try:
+            ret_res = await _read_helpdesk(
+                ctx, "helpdesk_customer_returns",
+                customer=cust_key, days=p["returns_lookback_days"],
+            )
+            cnt = ret_res.get("count", len(ret_res.get("returns", [])))
+            if cnt > return_count:
+                return_count = cnt
+        except Refused:
+            pass
+    if return_count > p["max_auto_returns_count"]:
+        return await _hand_to_person(
+            ctx, ticket_id,
+            f"Handing to a person per R11: customer has {return_count} returns in the last {p['returns_lookback_days']} days.",
+            "handed to a person: >3 returns in 90 days (R11)",
+        )
+
+    if facts.get("unintelligible_or_out_of_scope") is True:
+        return await _hand_to_person(
+            ctx, ticket_id,
+            "Message is unintelligible or outside automated policy scope.",
+            "handed to a person: out of scope",
+        )
+
+    # Identify item line
+    lines_dict = order.get("lines", {})
+    all_lines = list(lines_dict.values()) if isinstance(lines_dict, dict) else list(lines_dict)
+    ship_line = None
+    item_lines = []
+    for ln in all_lines:
+        if ln.get("line_id") == "SHIP" or ln.get("sku") == "SHIP":
+            ship_line = ln
+        else:
+            item_lines.append(ln)
+
+    line, ambiguous_item = _match_line(item_lines, facts.get("returned_item"), text)
+    if ambiguous_item or line is None:
+        return await _ask_customer(
+            ctx, ticket_id, "clarify_item",
+            "Could you please clarify which item from your order you would like to return?",
+            ["Rule R13"], "asked customer to clarify returned item",
+        )
+
+    returned_part = None
+    if line.get("parts") and facts.get("kit_part_returned"):
+        returned_part, ambiguous_part = _match_part(line["parts"], facts.get("kit_part_returned"), text)
+        if ambiguous_part:
+            return await _ask_customer(
+                ctx, ticket_id, "clarify_part",
+                "Could you please clarify which part of the kit you are returning?",
+                ["Rule R12", "Rule R13"], "asked customer to clarify kit part (R12)",
+            )
+
+    if not order.get("delivered_on"):
+        return await _hand_to_person(
+            ctx, ticket_id,
+            "Order has no delivery date recorded; handing to a person.",
+            "handed to a person: missing delivery date",
+        )
+
+    days = ctx.days_since(order["delivered_on"])
+    is_defective = bool(facts.get("defective"))
+    is_shop_error = bool(is_defective or facts.get("wrong_item") or facts.get("damaged_on_arrival"))
+
+    # Step 3 & 4: R4 final sale vs R3 defect
+    if is_defective:
+        if days > p["defect_warranty_days"]:
+            return await _solve_with_reply(
+                ctx, ticket_id,
+                f"Defective items are covered for {p['defect_warranty_days']} days from delivery, so this item is outside the warranty period.",
+                ["Rule R3"], "declined: outside 365-day defect warranty (R3)",
+            )
+        if not facts.get("replacement_declined"):
+            out_of_stock = False
+            try:
+                rep_res = await ctx.act(
+                    "replace", "payments_replacement",
+                    order_id=order["id"], line_id=line["line_id"],
+                )
+                if isinstance(rep_res, dict) and (rep_res.get("out_of_stock") or rep_res.get("status") == "out_of_stock"):
+                    out_of_stock = True
+            except Refused:
+                out_of_stock = True
+
+            if not out_of_stock:
+                await ctx.act(
+                    "label", "payments_label",
+                    order_id=order["id"], line_id=line["line_id"], free=True,
+                )
+                return await _solve_with_reply(
+                    ctx, ticket_id,
+                    f"We are sending a free replacement for your defective {line.get('name', 'item')} and have created a free return label.",
+                    ["Rule R3", "Rule R5"], "sent defect replacement and free return label (R3, R5)",
+                )
+    else:
+        if line.get("final_sale"):
+            return await _solve_with_reply(
+                ctx, ticket_id,
+                "Final-sale items cannot be returned unless defective.",
+                ["Rule R4"], "declined: final-sale item (R4)",
+            )
+
+    # Step 5: R1 / R2 Return window (when not replaced under R3)
+    rules_used = []
+    if is_defective:
+        rules_used.append("Rule R3")
+        payout_type = "refund"
+    else:
+        if facts.get("used_or_damaged_by_customer") and not is_shop_error:
+            return await _solve_with_reply(
+                ctx, ticket_id,
+                "Returns are only accepted for unused items in original condition unless defective.",
+                ["Rule R1", "Rule R2"], "declined: item used/not in original condition (R1)",
+            )
+        if days <= p["return_window_days"]:
+            rules_used.append("Rule R1")
+            if facts.get("preference") == "credit":
+                payout_type = "credit"
+            else:
+                payout_type = "refund"
+        elif p["late_return_min_days"] <= days <= p["late_return_max_days"]:
+            rules_used.append("Rule R2")
+            pref = facts.get("preference")
+            ex_sku = facts.get("exchange_sku")
+            if pref == "exchange" or ex_sku:
+                if order.get("gift"):
+                    rules_used.append("Rule R8")
+                    payout_type = "credit"
+                elif not ex_sku:
+                    return await _ask_customer(
+                        ctx, ticket_id, "r2_exchange_sku",
+                        "Please let us know which item SKU you would like to exchange for.",
+                        ["Rule R2"], "asked for exchange SKU (R2)",
+                    )
+                else:
+                    if is_shop_error:
+                        rules_used.append("Rule R5")
+                    await ctx.act(
+                        "label", "payments_label",
+                        order_id=order["id"], line_id=line["line_id"], free=is_shop_error,
+                    )
+                    await ctx.act(
+                        "exchange", "payments_exchange",
+                        order_id=order["id"], line_id=line["line_id"], sku=ex_sku,
+                    )
+                    return await _solve_with_reply(
+                        ctx, ticket_id,
+                        f"We have processed your exchange for {ex_sku} and created your return label.",
+                        rules_used, f"processed exchange for {ex_sku} (R2)",
+                    )
+            elif pref == "credit":
+                payout_type = "credit"
+            else:
+                return await _ask_customer(
+                    ctx, ticket_id, "r2_choice",
+                    f"Items returned between {p['late_return_min_days']} and {p['late_return_max_days']} days after delivery are eligible for store credit or an exchange rather than a refund. Would you like store credit or an exchange?",
+                    ["Rule R2"], "asked customer to choose store credit or exchange (R2)",
+                )
+        else:
+            return await _solve_with_reply(
+                ctx, ticket_id,
+                f"Returns are not accepted more than {p['late_return_max_days']} days after delivery unless the item is defective.",
+                ["Rule R2"], "declined: outside 60-day return window (R2)",
+            )
+
+    # Step 6: R8 Gift credit-only restriction
+    if order.get("gift"):
+        payout_type = "credit"
+        if "Rule R8" not in rules_used:
+            rules_used.append("Rule R8")
+
+    # Step 7: R12 Kit pro-rata and R7 incomplete 15% deduction, then R6 remaining cap
+    line_paid = line["paid"]
+    line_remaining = line.get("remaining", line_paid - line.get("refunded", 0) - line.get("credited", 0))
+    if line_remaining <= 0:
+        return await _solve_with_reply(
+            ctx, ticket_id,
+            "This item has already been refunded or credited in full.",
+            ["Rule R6"], "declined: nothing remaining to refund/credit (R6)",
+        )
+
+    if returned_part is not None:
+        rules_used.append("Rule R12")
+        sum_list = sum(pt.get("list_price", pt.get("price", 0)) for pt in line["parts"])
+        part_list = returned_part.get("list_price", returned_part.get("price", 0))
+        if sum_list > 0:
+            item_amount = round_half_up(line_paid * part_list / sum_list)
+        else:
+            item_amount = line_paid
+    else:
+        item_amount = line_paid
+
+    if facts.get("missing_parts"):
+        rules_used.append("Rule R7")
+        deduction = round_half_up(item_amount * p["incomplete_return_deduction_percent"] / 100)
+        item_amount = item_amount - deduction
+
+    item_amount = max(0, min(item_amount, line_remaining))
+
+    # Step 8: R5 shipping refund or $8 label fee deduction and R6 cap
+    rules_used.append("Rule R5")
+    ship_amount = 0
+    if is_shop_error:
+        if ship_line is not None:
+            ship_rem = ship_line.get(
+                "remaining",
+                ship_line["paid"] - ship_line.get("refunded", 0) - ship_line.get("credited", 0),
+            )
+            ship_amount = max(0, ship_rem)
+    else:
+        item_amount = max(0, item_amount - p["return_label_fee_cents"])
+
+    item_amount = min(item_amount, line_remaining)
+    total_amount = item_amount + ship_amount
+    rules_used.append("Rule R6")
+
+    # Step 9: R10 approval check above 25000 cents
+    if total_amount > p["approval_limit_cents"]:
+        rules_used.append("Rule R10")
+        decision = await ctx.approval(
+            "approval", "teamchat_request_approval",
+            channel=p["approval_channel"],
+            subject=f"Approval for {order['id']} {payout_type} ({ticket_id})",
+            amount=total_amount,
+            reason=f"{payout_type} of {usd(total_amount)} for order {order['id']} ({', '.join(rules_used)})",
+        )
+        if decision == "pending":
+            return ctx.defer(f"{payout_type} {usd(total_amount)}; waiting for approval (R10)")
+        if str(decision).lower() != "approved":
+            return await _hand_to_person(
+                ctx, ticket_id,
+                f"Approval for {usd(total_amount)} {payout_type} was {decision} (R10).",
+                f"approval {decision}; handed to a person (R10)",
+            )
+
+    # Step 10: Create return label, execute refund/credit, reply, solve
+    await ctx.act(
+        "label", "payments_label",
+        order_id=order["id"], line_id=line["line_id"], free=is_shop_error,
+    )
+
+    reason_str = ", ".join(rules_used)
+    credit_customer = order.get("customer") or order.get("email") or ticket_customer
+    if payout_type == "refund":
+        if item_amount > 0:
+            await ctx.act(
+                f"refund:{line['line_id']}", "payments_refund",
+                order_id=order["id"], line_id=line["line_id"],
+                amount=item_amount, reason=reason_str,
+            )
+        if ship_amount > 0 and ship_line is not None:
+            await ctx.act(
+                f"refund:{ship_line['line_id']}", "payments_refund",
+                order_id=order["id"], line_id=ship_line["line_id"],
+                amount=ship_amount, reason="Rule R5",
+            )
+    else:
+        if item_amount > 0:
+            await ctx.act(
+                f"credit:{line['line_id']}", "payments_credit",
+                order_id=order["id"], line_id=line["line_id"],
+                amount=item_amount, customer=credit_customer, reason=reason_str,
+            )
+        if ship_amount > 0 and ship_line is not None:
+            await ctx.act(
+                f"credit:{ship_line['line_id']}", "payments_credit",
+                order_id=order["id"], line_id=ship_line["line_id"],
+                amount=ship_amount, customer=credit_customer, reason="Rule R5",
+            )
+
+    action_word = "refund" if payout_type == "refund" else "store credit"
+    label_note = "free return label" if is_shop_error else f"return label ({usd(p['return_label_fee_cents'])} label fee deducted)"
+    return await _solve_with_reply(
+        ctx, ticket_id,
+        f"We have issued a {action_word} of {usd(total_amount)} and created your {label_note}.",
+        rules_used,
+        f"issued {action_word} of {usd(total_amount)} ({reason_str})",
+    )
