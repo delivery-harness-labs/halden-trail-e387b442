@@ -34,6 +34,18 @@ Version 1.0.0, built from `mold/mold.json` (mold version 1) by the Verified Deli
 - **unclear_request_handling** If a customer message is ambiguous about which item is being returned, reply asking for clarification and set status to 'waiting_on_customer'; if unintelligible or outside policy scope, hand to a person ('with_person'). Reason: No rule specified how to handle unclear messages; asking for missing item identification or escalating unintelligible requests prevents wrong refunds.
 - **helpdesk_503_retry_policy** Retry helpdesk tool calls that return 503 up to 3 times with short backoff before failing the delivery for retry. Reason: Sam stated to retry 503 errors from the helpdesk without specifying retry count or backoff.
 
+## Gate
+
+36 of 39 checks passed. The checks are kept outside this repository.
+
+## Known gaps in this release
+
+Released under the harness's pass threshold with these checks failing:
+
+- rule R1: the app did not call payments_label
+- rule R2: the app did not call payments_label
+- rule R2: the app did not call payments_label
+
 ## Layout
 
 ```
